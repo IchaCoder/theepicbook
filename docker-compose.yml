@@ -1,0 +1,97 @@
+services:
+  reverse-proxy:
+    image: nginx:alpine
+    ports:
+      - "81:80"
+    volumes:
+      - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./logs/proxy:/var/log/nginx
+    depends_on:
+      frontend:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    networks:
+      - front-tier
+
+  frontend:
+    image: ${FRONTEND_IMAGE:-theepicbook-frontend:local}
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "wget",
+          "-q",
+          "--spider",
+          "http://127.0.0.1/assets/css/style.css",
+        ]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    networks:
+      - front-tier
+
+  backend:
+    image: ${BACKEND_IMAGE:-theepicbook-backend:local}
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    env_file:
+      - ./backend/.env
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "require('http').get('http://127.0.0.1:8080/health', (r) => process.exit(r.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))",
+        ]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 30s
+    depends_on:
+      database:
+        condition: service_healthy
+    networks:
+      - front-tier
+      - back-tier
+
+  database:
+    image: mysql:8.0
+    env_file:
+      - ./backend/.env
+    volumes:
+      - db_data:/var/lib/mysql
+      - ./db/BuyTheBook_Schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+      - ./db/author_seed.sql:/docker-entrypoint-initdb.d/02-author-seed.sql:ro
+      - ./db/books_seed.sql:/docker-entrypoint-initdb.d/03-books-seed.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", 'mysqladmin ping -h 127.0.0.1 -uroot -p"$${MYSQL_ROOT_PASSWORD}" --silent']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    networks:
+      - back-tier
+
+networks:
+  front-tier:
+    name: front-tier
+  back-tier:
+    name: back-tier
+    internal: true
+
+volumes:
+  db_data:
+    name: db_data
