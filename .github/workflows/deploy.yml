@@ -1,9 +1,13 @@
 name: Build and deploy
 
 on:
-  push:
+  workflow_run:
+    workflows:
+      - Sync VM Codebase
     branches:
       - main
+    types:
+      - completed
 
 permissions:
   contents: read
@@ -11,10 +15,13 @@ permissions:
 
 jobs:
   build-and-deploy:
+    if: ${{ github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
 
       - name: Set image names
         id: images
@@ -38,7 +45,7 @@ jobs:
           context: .
           file: backend/Dockerfile
           push: true
-          tags: ${{ steps.images.outputs.base }}-backend:${{ github.sha }}
+          tags: ${{ steps.images.outputs.base }}-backend:${{ github.event.workflow_run.head_sha }}
 
       - name: Build and push frontend image
         uses: docker/build-push-action@v6
@@ -46,7 +53,7 @@ jobs:
           context: .
           file: frontend/Dockerfile
           push: true
-          tags: ${{ steps.images.outputs.base }}-frontend:${{ github.sha }}
+          tags: ${{ steps.images.outputs.base }}-frontend:${{ github.event.workflow_run.head_sha }}
 
       - name: Start SSH agent
         uses: webfactory/ssh-agent@v0.9.0
@@ -67,11 +74,10 @@ jobs:
           VM_HOST: ${{ secrets.VM_HOST }}
           VM_USER: ${{ secrets.VM_USER }}
           VM_SSH_PORT: ${{ secrets.VM_SSH_PORT }}
-          VM_APP_DIR: ${{ secrets.VM_APP_DIR }}
           GHCR_PULL_USERNAME: ${{ secrets.GHCR_PULL_USERNAME }}
           GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
           IMAGE_BASE: ${{ steps.images.outputs.base }}
-          IMAGE_TAG: ${{ github.sha }}
+          IMAGE_TAG: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -eu
 
@@ -81,15 +87,14 @@ jobs:
             'IFS= read -r ghcr_username; docker login ghcr.io --username "$ghcr_username" --password-stdin'
 
           printf -v remote_args '%q ' \
-            "$VM_APP_DIR" \
             "$IMAGE_BASE-backend:$IMAGE_TAG" \
             "$IMAGE_BASE-frontend:$IMAGE_TAG"
           ssh -p "${VM_SSH_PORT:-22}" "$VM_USER@$VM_HOST" \
             "bash -s -- ${remote_args% }" <<'REMOTE'
           set -eu
-          cd "$1"
-          export BACKEND_IMAGE="$2"
-          export FRONTEND_IMAGE="$3"
+          cd /home/ubuntu/theepicbook
+          export BACKEND_IMAGE="$1"
+          export FRONTEND_IMAGE="$2"
           docker compose pull backend frontend
           docker compose up -d --no-build --remove-orphans
           REMOTE

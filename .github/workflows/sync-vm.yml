@@ -1,0 +1,62 @@
+name: Sync VM Codebase
+
+on:
+  push:
+    branches:
+      - main
+
+concurrency:
+  group: vm-codebase-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Start SSH agent
+        uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.VM_SSH_PRIVATE_KEY }}
+
+      - name: Configure SSH host verification
+        env:
+          VM_SSH_KNOWN_HOSTS: ${{ secrets.VM_SSH_KNOWN_HOSTS }}
+        run: |
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+          printf '%s\n' "$VM_SSH_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/known_hosts"
+
+      - name: Pull main branch on VM
+        env:
+          VM_HOST: ${{ secrets.VM_HOST }}
+          VM_USER: ${{ secrets.VM_USER }}
+          VM_SSH_PORT: ${{ secrets.VM_SSH_PORT }}
+        run: |
+          ssh -p "${VM_SSH_PORT:-22}" "$VM_USER@$VM_HOST" bash -s <<'REMOTE'
+          set -eu
+          repo_dir=/home/ubuntu/theepicbook
+          cd "$repo_dir"
+          test "$(git branch --show-current)" = main
+
+          backup_dir=$(mktemp -d)
+          trap 'rm -rf -- "$backup_dir"' EXIT
+          git ls-files --others --ignored --exclude-standard -z > "$backup_dir/files"
+
+          while IFS= read -r -d '' file; do
+            mkdir -p "$backup_dir/$(dirname "$file")"
+            cp -a -- "$repo_dir/$file" "$backup_dir/$file"
+          done < "$backup_dir/files"
+
+          git pull --ff-only origin main
+
+          while IFS= read -r -d '' file; do
+            if [ ! -e "$repo_dir/$file" ] && [ ! -L "$repo_dir/$file" ]; then
+              mkdir -p "$repo_dir/$(dirname "$file")"
+              cp -a -- "$backup_dir/$file" "$repo_dir/$file"
+            fi
+          done < "$backup_dir/files"
+          REMOTE
