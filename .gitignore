@@ -3,4 +3,3 @@ node_modules
 backend/.env
 backups/
 logs/proxy/*.log
-.github/

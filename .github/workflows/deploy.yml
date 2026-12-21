@@ -1,0 +1,108 @@
+name: Build and deploy
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set image names
+        id: images
+        run: |
+          repository="$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          echo "base=ghcr.io/${repository}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push backend image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: backend/Dockerfile
+          push: true
+          tags: ${{ steps.images.outputs.base }}-backend:${{ github.sha }}
+
+      - name: Build and push frontend image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: frontend/Dockerfile
+          push: true
+          tags: ${{ steps.images.outputs.base }}-frontend:${{ github.sha }}
+
+      - name: Start SSH agent
+        uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.VM_SSH_PRIVATE_KEY }}
+
+      - name: Configure SSH host verification
+        env:
+          VM_SSH_KNOWN_HOSTS: ${{ secrets.VM_SSH_KNOWN_HOSTS }}
+        run: |
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+          printf '%s\n' "$VM_SSH_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/known_hosts"
+
+      - name: Pull images and restart Compose stack
+        env:
+          VM_HOST: ${{ secrets.VM_HOST }}
+          VM_USER: ${{ secrets.VM_USER }}
+          VM_SSH_PORT: ${{ secrets.VM_SSH_PORT }}
+          VM_APP_DIR: ${{ secrets.VM_APP_DIR }}
+          GHCR_PULL_USERNAME: ${{ secrets.GHCR_PULL_USERNAME }}
+          GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
+          IMAGE_BASE: ${{ steps.images.outputs.base }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          set -eu
+
+          printf '%s\n%s' "$GHCR_PULL_USERNAME" "$GHCR_PULL_TOKEN" | ssh \
+            -p "${VM_SSH_PORT:-22}" \
+            "$VM_USER@$VM_HOST" \
+            'IFS= read -r ghcr_username; docker login ghcr.io --username "$ghcr_username" --password-stdin'
+
+          printf -v remote_args '%q ' \
+            "$VM_APP_DIR" \
+            "$IMAGE_BASE-backend:$IMAGE_TAG" \
+            "$IMAGE_BASE-frontend:$IMAGE_TAG"
+          ssh -p "${VM_SSH_PORT:-22}" "$VM_USER@$VM_HOST" \
+            "bash -s -- ${remote_args% }" <<'REMOTE'
+          set -eu
+          cd "$1"
+          export BACKEND_IMAGE="$2"
+          export FRONTEND_IMAGE="$3"
+          docker compose pull backend frontend
+          docker compose up -d --no-build --remove-orphans
+          REMOTE
+
+      - name: Verify public health endpoint
+        env:
+          PUBLIC_HEALTH_URL: ${{ secrets.PUBLIC_HEALTH_URL }}
+        run: |
+          curl \
+            --fail \
+            --silent \
+            --show-error \
+            --retry 12 \
+            --retry-delay 5 \
+            --retry-connrefused \
+            "$PUBLIC_HEALTH_URL"
